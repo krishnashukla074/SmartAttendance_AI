@@ -1,5 +1,5 @@
 // SmartAttend AI Assistant — Professional chatbot UI, task manager & privacy settings.
-// Strictly ₹0: prefers Local Smart Engine (logic.js) and Chrome On-Device AI before Cloud Gemini.
+// Local calculations, optional browser AI and consent-based cloud chat.
 // Wrapped in ph-no-capture so analytics never records private academic chat messages.
 
 import { buddy, icon } from './console.js';
@@ -10,19 +10,11 @@ import {
   answerLocally,
   detectBrowserAI,
   askBrowserAI,
-  checkCloudAI,
-  askCloudGemini,
-  getDailyUsage,
-  getCooldownRemaining,
-  normalizeApiUrl,
-  cloudTopicFor,
-  CLOUD_TOPICS,
+  askCoach, coachStats, exactRequest, getDailyUsage, normalizeApiUrl,
   dmy,
 } from './ai-engine.js';
 
 const CHAT_KEY = 'smartattend7.ai.chat.v2';
-const PREFS_KEY = 'smartattend7.ai.prefs.v2';
-
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 const SVG = {
@@ -34,25 +26,6 @@ const SVG = {
   trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
 };
 const ic = (name, size = 18) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SVG[name]}</svg>`;
-
-function loadPrefs() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
-    return {
-      mode: ['auto', 'local', 'ondevice', 'cloud'].includes(raw.mode) ? raw.mode : 'local',
-      
-      cloudConsent: raw.cloudConsent === true,
-      includeNames: false,
-      includeTasks: false,
-    };
-  } catch {
-    return { mode: 'local', cloudConsent: false, includeNames: false, includeTasks: false };
-  }
-}
-
-function savePrefs(p) {
-  try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch {}
-}
 
 function loadMessages(key) {
   try {
@@ -115,15 +88,14 @@ const STARTER_CHIPS = [
   'Give me a study plan',
 ];
 
-export function openAssistant({ initialQuestion, getState, getSubjects, today, onStateChange, getIdToken, isSampleMode }) {
+export function openAssistant({ initialQuestion, getState, getSubjects, today, onStateChange, isSampleMode }) {
   // Close any existing dialog first
   const existing = document.querySelector('dialog.sa-ai-dlg');
-  if (existing) existing.remove();
+  if (existing) existing.close();
 
-  const prefs = loadPrefs();
-  const effectiveUrl = () => normalizeApiUrl(AI_API_URL);
-
-  if (!effectiveUrl()) { prefs.cloudConsent = false; if (prefs.mode === 'cloud') prefs.mode = 'local'; }
+  const apiUrl = normalizeApiUrl(AI_API_URL);
+  let cloud = false, shareStats = false, pending = '', active = null;
+  let history = [];
   let tab = 'chat'; // 'chat' | 'tasks' | 'settings'
   const sample = !!isSampleMode?.();
   const chatKey = sample ? CHAT_KEY+'.sample' : CHAT_KEY;
@@ -135,7 +107,6 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
   let busy = false;
   let draftText = '';
   let browserAI = { status: 'checking' };
-  let cloudAI = { status: effectiveUrl() ? 'not_checked' : 'unset', configured: false, model: '', authRequired: false };
   let dlProgress = null;
   let statusNote = '';
 
@@ -165,27 +136,19 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
   if (appRoot && appRoot.dataset.theme) dlg.dataset.theme = appRoot.dataset.theme;
 
   function statusSummary() {
-    if(sample) return { dot:'local', text:'Sample data · Local' };
-    const cd = getCooldownRemaining();
-    if (cd > 0 && (prefs.mode === 'cloud' || cloudAI.status === 'ready')) {
-      return { dot: 'warn', text: `Gemini paused (${cd}s) · Local ready` };
-    }
-    if (prefs.mode === 'local') return { dot: 'local', text: 'On this device' };
-    if (prefs.mode === 'ondevice') {
-      return browserAI.status === 'available'
-        ? { dot: 'ok', text: 'On-Device AI ready · ₹0 private' }
-        : { dot: 'warn', text: `On-Device: ${browserAI.status}` };
-    }
-    if (prefs.mode === 'cloud') {
-      if (cloudAI.status === 'ready' && prefs.cloudConsent) return { dot: 'ok', text: `Gemini ready · ${cloudAI.model || 'free tier'}` };
-      if (cloudAI.status === 'ready') return { dot: 'warn', text: 'Gemini found · Enable consent in Settings' };
-      return { dot: 'local', text: 'Local fallback · Cloud pilot unavailable' };
-    }
-    // Auto
-    if (cloudAI.status === 'ready' && prefs.cloudConsent) return { dot: 'ok', text: `Auto · Local + Gemini (${cloudAI.model || 'free'})` };
-    if (browserAI.status === 'available') return { dot: 'ok', text: 'Auto · Local + On-Device AI' };
-    if (cloudAI.status === 'ready' && !prefs.cloudConsent) return { dot: 'warn', text: 'Auto · Gemini ready (review privacy)' };
-    return { dot: 'local', text: 'On this device' };
+    const label = cloud ? 'Cloudflare AI on' : browserAI.status === 'available' ? 'On-device AI' : 'Local tools';
+    return {dot:cloud ? 'cloud' : 'local', text:(sample ? 'Sample · ' : '') + label};
+  }
+
+  function chatControls() {
+    if (!apiUrl) return '';
+    const disabled = busy ? 'disabled' : '';
+    return `<div class="sa-ai-banner ${cloud ? 'ok' : ''}">
+      <span>${cloud
+        ? 'Cloudflare AI · Last two AI exchanges included' + (shareStats ? ' · Attendance stats on' : '')
+        : 'AI chat sends your questions and last two AI exchanges to Cloudflare. Leave out personal details.'}</span>
+      <button type="button" data-ai-act="cloud" ${disabled}>${cloud ? 'Turn off' : pending ? 'Enable &amp; send' : 'Enable AI chat'}</button>
+    </div>`;
   }
 
   function pendingTaskCount() {
@@ -194,40 +157,20 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
   }
 
   function renderChatBody() {
-    const cd = getCooldownRemaining();
-    const banner = (() => {
-      if (sample) return '';
-      if (cd > 0) {
-        return `<div class="sa-ai-banner warn"><span>Free Gemini quota is cooling down (${cd}s left). Exact local calculations still work!</span></div>`;
-      }
-      if (cloudAI.status === 'ready' && !prefs.cloudConsent && prefs.mode !== 'local') {
-        return `<div class="sa-ai-banner ok"><span><b>Gemini is connected!</b> Opt in to use generic topics only; your academic records stay local.</span><button type="button" data-ai-act="openSettings">Review</button></div>`;
-      }
-      if (statusNote) {
-        return `<div class="sa-ai-banner"><span>${esc(statusNote)}</span><button type="button" data-ai-act="dismissNote">Hide</button></div>`;
-      }
-      return '';
-    })();
-
-    const canOfferGemini = false; // personalized questions never leave the device
     const lastIdx = messages.length - 1;
 
     const msgHtml = messages.map((m, i) => {
       const isUser = m.role === 'user';
-      const srcLabel = m.source === 'gemini'
-        ? `${esc(m.model || 'Gemini')}${m.cached ? ' · cached' : ''}`
-        : m.source === 'ondevice'
-        ? 'On-Device AI · ₹0 private'
-        : 'Calculated locally';
-      const askCloudBtn = (!isUser && m.source === 'local' && canOfferGemini && m.question && i === lastIdx)
-        ? `<button type="button" data-ai-act="escalate" data-i="${i}">Ask Gemini to explain</button>`
-        : '';
+      const srcLabel = m.source === 'cloud' ? 'Cloudflare AI' : m.source === 'ondevice' ? 'On-device AI' :
+        m.source === 'notice' ? 'Chat status' : m.source === 'gemini' ? 'Gemini' : 'Local tools';
+      const retry = !isUser && i === lastIdx && pending && cloud && !busy
+        ? '<button type="button" data-ai-act="retry">Retry</button>' : '';
       const chips = (!isUser && i === lastIdx && Array.isArray(m.suggestions) && m.suggestions.length && !busy)
         ? `<div class="sa-ai-chips">${m.suggestions.map((c) => `<button type="button" class="sa-ai-chip" data-ai-act="chip" data-q="${esc(c)}">${esc(c)}</button>`).join('')}</div>`
         : '';
       return `<div class="sa-ai-msg ${isUser ? 'user' : 'bot'}">
         <div class="sa-ai-bubble">${m.projection && Array.isArray(m.projection.subjects) ? projectionCard(m.projection) : renderMarkdown(m.text)}</div>
-        ${isUser ? '' : `<div class="sa-ai-meta"><span>${srcLabel}</span>${askCloudBtn}</div>`}
+        ${isUser ? '' : `<div class="sa-ai-meta"><span>${srcLabel}</span>${retry}</div>`}
         ${chips}
       </div>`;
     }).join('');
@@ -237,7 +180,7 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
       ? `<div class="sa-ai-banner"><span>Downloading On-Device AI model: <b>${dlProgress}%</b></span></div>`
       : '';
 
-    return `${banner}${dlBar}<div class="sa-ai-msgs" role="log" aria-live="polite">${msgHtml}${typing}</div>`;
+    return `${dlBar}<div class="sa-ai-msgs" role="log" aria-live="polite">${msgHtml}${typing}</div>`;
   }
 
   function renderTasksBody() {
@@ -277,49 +220,21 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
   }
 
   function renderSettingsBody() {
-    const usage = getDailyUsage(today);
-    if(sample) return '<div class="sa-ai-setcard">Sample mode uses local calculations. Exit sample data to configure browser AI or check the cloud connection.</div><button class="sa-btn" data-ai-act="clearChat">Clear sample chat</button>';
-    const cd = getCooldownRemaining();
-    const urlVal = effectiveUrl();
-    const cloudLabel = cloudAI.status === 'ready'
-      ? `Connected (${cloudAI.model || 'Gemini'}${cloudAI.authRequired ? ', auth required' : ''})`
-      : cloudAI.status === 'unconfigured'
-      ? 'Reachable, but GEMINI_API_KEY is not set on server'
-      : cloudAI.status === 'checking'
-      ? 'Checking…'
-      : cloudAI.status === 'unset'
-      ? 'Not configured (Local & On-Device still work)'
-      : ({not_checked:'Not checked',unsafe:'Blocked: backend lacks required safety controls',disabled:'Pilot disabled',sign_in:'Sign in to check eligibility',ineligible:'Not eligible for cloud pilot'}[cloudAI.status] || 'Offline / unreachable');
-
     return `<div class="sa-ai-setcard">
-      <b>Assistant Mode</b>
-      <select class="sa-input" data-ai-in="mode" aria-label="Assistant mode">
-        <option value="auto" ${prefs.mode === 'auto' ? 'selected' : ''}>Auto (Local first → On-Device${effectiveUrl() ? ' → Gemini' : ''})</option>
-        <option value="local" ${prefs.mode === 'local' ? 'selected' : ''}>Fast local · offline</option>
-        <option value="ondevice" ${prefs.mode === 'ondevice' ? 'selected' : ''}>Browser AI · Gemini Nano</option>
-        <option value="cloud" ${effectiveUrl() ? '' : 'disabled'} ${prefs.mode === 'cloud' ? 'selected' : ''}>Cloud Gemini · Worker</option>
-      </select>
-      <div class="sa-ai-kv"><span>Local engine</span><b>Always ready · ₹0</b></div>
-      <div class="sa-ai-kv"><span>Browser On-Device AI</span><b>${esc(browserAI.status)}</b></div>
-      <div class="sa-ai-kv"><span>Cloud Gemini proxy</span><b>${esc(cloudLabel)}</b></div>
-      <div class="sa-ai-kv"><span>Cloud calls today</span><b>${usage.count}${cd > 0 ? ` (cooldown ${cd}s)` : ''}</b></div>
-      ${browserAI.status === 'downloadable' ? `<button type="button" class="sa-btn sm" data-ai-act="prepOnDevice">Prepare On-Device AI model</button>` : ''}
+      <b>Chat privacy</b>
+      <p class="small muted">Attendance calculations and task updates run locally. Cloud chat turns off when you close the assistant. Your chat stays in this browser tab until cleared.</p>
+      ${chatControls()}
+      ${cloud ? `<label class="sa-ai-setrow">
+        <div><b>Share attendance numbers</b><span>Include target, totals, percentages and counts by subject number for personalized advice. No names, grades or tasks. Changing this resets AI context.</span></div>
+        <input type="checkbox" data-ai-in="stats" ${shareStats ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+      </label>` : ''}
+      <div class="sa-ai-kv"><span>AI replies today</span><b>${getDailyUsage(today).count}</b></div>
+      <div class="sa-ai-kv"><span>On-device AI</span><b>${esc(browserAI.status)}</b></div>
+      ${browserAI.status === 'downloadable' ? '<button type="button" class="sa-btn sm" data-ai-act="prepOnDevice">Prepare on-device model</button>' : ''}
       ${dlProgress !== null ? `<div class="sa-ai-progress"><i style="width:${dlProgress}%"></i></div>` : ''}
+      ${statusNote ? `<p role="status">${esc(statusNote)}</p>` : ''}
     </div>
-
-    ${effectiveUrl() && !sample ? `<div class="sa-ai-setcard">
-      <b>Cloud Gemini (approved adult pilot)</b>
-      <p class="small muted">Connection is configured by the developer. Public users use local or on-device AI. Only approved adults in India may use generic Gemini topics; no academic records, notes, or chat messages are sent.</p>
-      <p class="small muted">Backend: ${esc(urlVal || 'Not configured')}</p>
-      <button type="button" class="sa-btn sm" data-ai-act="checkCloud">Check connection</button>
-      <label class="sa-ai-setrow">
-        <div><b>Allow generic cloud requests</b><span>Google may use free-tier inputs to improve services. Only fixed public topics are submitted.</span></div>
-        <input type="checkbox" data-ai-in="cloudConsent" ${prefs.cloudConsent ? 'checked' : ''} ${cloudAI.status !== 'ready' ? 'disabled' : ''}>
-      </label>
-      ${cloudAI.status === 'ready' && prefs.cloudConsent ? Object.keys(CLOUD_TOPICS).map(q => `<button type="button" class="sa-btn sm" data-ai-act="cloudTopic" data-q="${esc(q)}">${esc(q)}</button>`).join('') : ''}
-    </div>` : ''}
-    
-    <button type="button" class="sa-btn danger sm" data-ai-act="clearChat" >${ic('trash', 16)}Clear chat history</button>`;
+    <button type="button" class="sa-btn danger sm" data-ai-act="clearChat">${ic('trash',16)}Clear chat history</button>`;
   }
 
   function render() {
@@ -356,13 +271,14 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
         ${tab === 'chat' ? renderChatBody() : tab === 'tasks' ? renderTasksBody() : renderSettingsBody()}
       </div>
       ${tab === 'chat' ? `<footer class="sa-ai-foot">
+        ${chatControls()}
         <form class="sa-ai-form" data-ai-form="chat">
           <textarea class="sa-ai-input" name="q" rows="1" placeholder="Ask SmartAttend AI…" maxlength="1000" aria-label="Message SmartAttend AI"></textarea>
           <button type="submit" class="sa-ai-send" ${busy ? 'disabled' : ''} aria-label="Send message">${ic('send', 18)}</button>
         </form>
         <div class="sa-ai-hint">
           <span>Attendance calculations stay local</span>
-          <span>${usage.count} cloud call${usage.count === 1 ? '' : 's'} today</span>
+          <span>${usage.count} cloud ${usage.count === 1 ? 'reply' : 'replies'} today</span>
         </div>
       </footer>` : ''}
     `;
@@ -392,125 +308,72 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
     }
   }
 
-  async function currentToken() {
-    try { return typeof getIdToken === 'function' ? await getIdToken() : ''; } catch { return ''; }
-  }
-
-  // Generic preset responses only, kept in memory until the dialog closes.
-  const topicCache = new Map();
-  async function tryCloud(question) {
-    if (isSampleMode && isSampleMode()) return {ok:false,message:'Cloud AI disabled in sample mode.'};
-    const topic = cloudTopicFor(question);
-    if (!topic) return {ok:false,message:'Personal questions stay on this device. Choose a generic cloud topic in Settings.'};
-    if (!prefs.cloudConsent || cloudAI.status !== 'ready') return {ok:false,message:'Cloud pilot is not available for this account.'};
-    const idToken = await currentToken();
-    if(!idToken) return {ok:false,message:'Sign in to use cloud topics.'};
-    const key=topic;
-    const hit = topicCache.get(key);
-    if(hit && hit.token===idToken && Date.now()-hit.at<300000) return {...hit.result,cached:true};
-    const result=await askCloudGemini({apiUrl:effectiveUrl(),topic,idToken,today});
-    if(result.ok && topic!=='health') topicCache.set(key,{result,token:idToken,at:Date.now()});
-    return result;
-  }
-
-  async function handleQuestion(rawQ, { forceCloud = false } = {}) {
-    const question = String(rawQ || '').trim();
-    if (!question || busy) return;
-    statusNote = '';
-    if (!forceCloud || cloudTopicFor(question)) {
-      messages.push({ role: 'user', text: question, at: Date.now() });
-    }
-    const ctx = context();
-
-    // Tier 0: Exact local answer (0 API calls) unless user explicitly pressed "Ask Gemini to explain"
-    if (!forceCloud) {
-      const localRes = answerLocally(question, ctx.local, stateNow(), subsNow(), today);
-      if (localRes.handled) {
-        if (localRes.action) applyLocalAction(localRes.action);
-        messages.push({
-          role: 'bot',
-          text: localRes.reply,
-          projection: localRes.projection,
-          source: 'local',
-          question,
-          suggestions: localRes.suggestions || [],
-          at: Date.now(),
-        });
-        saveMessages(messages);
-        render();
-        return;
-      }
-    }
-
+  function finish(message) {
+    messages.push({role:'bot',at:Date.now(),...message});
     saveMessages(messages);
+    render();
+  }
+
+  async function handleQuestion(rawQ, retry = false) {
+    const question = String(rawQ || '').trim().slice(0,1000);
+    if (!question || busy) return;
+    pending = '';
+    if (!retry) messages.push({role:'user',text:question,at:Date.now()});
+    else if (messages.at(-1)?.source === 'notice') messages.pop();
+    const ctx = context();
+    const local = answerLocally(question,ctx.local,stateNow(),subsNow(),today);
+    if (!retry && exactRequest(question,local)) {
+      if (local.action) applyLocalAction(local.action);
+      finish({source:'local',text:local.reply,projection:local.projection,suggestions:local.suggestions || []});
+      return;
+    }
+    const controller = new AbortController();
+    active = controller;
     busy = true;
     render();
-
-    // Tier 1: On-Device AI (Chrome Gemini Nano) when selected or in Auto if ready & cloud not forced
-    const wantsOnDevice = !sample && !forceCloud && (prefs.mode === 'ondevice' || (prefs.mode === 'auto' && browserAI.status === 'available' && !(cloudTopicFor(question) && cloudAI.status === 'ready' && prefs.cloudConsent)));
-    if (wantsOnDevice && browserAI.status === 'available') {
-      try {
-        const res = await askBrowserAI({ question, context: ctx.cloud });
-        if (res.ok && res.reply) {
-          messages.push({ role: 'bot', text: res.reply, source: 'ondevice', model: res.model, suggestions: ['Can I skip tomorrow?', 'Lowest subject', 'My tasks'], at: Date.now() });
-          saveMessages(messages);
-          busy = false;
-          render();
-          return;
+    const timer = setTimeout(()=>controller.abort(),25000);
+    let result;
+    try {
+      if (cloud) {
+        result = await askCoach({apiUrl,question,history,today,signal:controller.signal,
+          stats:shareStats ? coachStats(ctx.local) : null});
+      } else {
+        if (browserAI.status === 'checking') browserAI = await detectBrowserAI();
+        if (browserAI.status === 'available' && active === controller) {
+          result = await askBrowserAI({question,context:ctx.cloud});
         }
-      } catch {
-        statusNote = 'On-device AI could not finish within the time limit. Showing a local answer instead.';
       }
+    } catch {
+      result = {ok:false,message:'The AI could not answer this time. Please retry.'};
+    } finally {
+      clearTimeout(timer);
     }
-
-    // Tier 2: Cloud Gemini via Cloudflare Worker proxy
-    const wantsCloud = forceCloud || (!!cloudTopicFor(question) && (prefs.mode === 'cloud' || prefs.mode === 'auto') && cloudAI.status === 'ready' && prefs.cloudConsent);
-    if (wantsCloud) {
-      const res = await tryCloud(question);
-      if (res.ok && res.reply) {
-        messages.push({
-          role: 'bot',
-          text: res.reply,
-          source: 'gemini',
-          model: res.model,
-          cached: !!res.cached,
-          suggestions: ['Can I skip tomorrow?', 'Lowest subject', 'My tasks'],
-          at: Date.now(),
-        });
-        saveMessages(messages);
-        busy = false;
-        render();
-        return;
-      }
-      statusNote = res.message || 'Cloud Gemini could not respond; showing local summary instead.';
-    }
-
-    // Graceful offline / quota-exhausted / unconfigured fallback using exact local summary
-    const o = ctx.local.overall;
-    const below = ctx.local.subjects.filter((s) => s.belowTarget);
-    const fallback = o.conducted > 0
-      ? `Here is your exact snapshot right now:\n- Overall: **${o.pct}%** (${o.attended}/${o.conducted}, target ${ctx.local.target}%)\n- ${o.pct >= ctx.local.target - L.EPS ? `Safe to skip **${o.safeToSkip}**` : `Attend next **${o.mustAttend === Infinity ? 'not reachable' : o.mustAttend}** in a row`}\n- Subjects below target: **${below.length}**\n- Pending tasks: **${ctx.local.tasks.pending.length}**\n\nFor open-ended coaching, use Chrome On-Device AI when available, or choose generic topics in Settings if eligible.`
-      : 'No attendance records are marked yet. Try asking: `Today\'s classes`, `Add task: Submit assignment due tomorrow`, or choose a generic cloud topic in **Settings** if eligible.';
-
-    messages.push({
-      role: 'bot',
-      text: fallback,
-      source: 'local',
-      suggestions: STARTER_CHIPS.slice(0, 4),
-      at: Date.now(),
-    });
-    saveMessages(messages);
+    if (active !== controller || !dlg.isConnected) return;
+    active = null;
     busy = false;
-    render();
+    if (result?.ok && result.reply) {
+      if (cloud) history = [...history,{role:'user',content:question.slice(0,600)},
+        {role:'assistant',content:result.reply.slice(0,900)}].slice(-4);
+      finish({source:result.source,text:result.reply});
+    } else {
+      pending = question;
+      finish({source:'notice',text:cloud ? result?.message || 'No reply received. Please retry.'
+        : apiUrl ? 'Choose **Enable & send** below for a personalized AI reply. Your question has stayed on this device so far.'
+        : 'AI is unavailable on this device. You can still check attendance and manage tasks locally.'});
+    }
   }
 
   async function refreshEngines() {
-    // Cloud checks are manual for local users; never wait on a remote backend to chat.
-    if(sample)return;
-    const browserCheck = detectBrowserAI().then(result=>{browserAI=result;if(tab==='settings'||(tab==='chat'&&prefs.mode!=='local'))render();});
-    const mayUseCloud = !sample && (prefs.mode==='cloud'||(prefs.mode==='auto'&&prefs.cloudConsent));
-    const cloudCheck = mayUseCloud ? (async()=>{cloudAI=await checkCloudAI(effectiveUrl(),currentToken);render();})() : Promise.resolve();
-    await Promise.allSettled([browserCheck,cloudCheck]);
+    browserAI = await detectBrowserAI();
+    if (dlg.isConnected) render();
+  }
+
+  function cancelChat() {
+    active?.abort();
+    active = null;
+    busy = cloud = shareStats = false;
+    history = [];
+    pending = '';
   }
 
   dlg.addEventListener('click', async (e) => {
@@ -526,28 +389,20 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
     if (act === 'close') { dlg.close(); return; }
     if (act === 'tab') { tab = el.dataset.v; render(); return; }
     if (act === 'openSettings') { tab = tab === 'settings' ? 'chat' : 'settings'; render(); return; }
-    if (act === 'dismissNote') { statusNote = ''; render(); return; }
-    if (act === 'cloudTopic') { tab = 'chat'; await handleQuestion(el.dataset.q || '', {forceCloud:true}); return; }
-    if (act === 'chip') { await handleQuestion(el.dataset.q || ''); return; }
-    if (act === 'escalate') {
-      const m = messages[Number(el.dataset.i)];
-      if (m && m.question) await handleQuestion(m.question, { forceCloud: true });
-      return;
-    }
-    if (act === 'clearChat') {
-      topicCache.clear();
-      messages = [];
-      saveMessages(messages);
-      statusNote = 'Chat history cleared.';
+    if (act === 'cloud' && !busy && apiUrl) {
+      if (cloud) cancelChat();
+      else cloud = true;
       tab = 'chat';
-      render();
+      if (pending) await handleQuestion(pending,true);
+      else render();
       return;
     }
-    if (act === 'checkCloud') {
-      if(sample)return;
-      cloudAI = { status: 'checking', configured: false, model: '', authRequired: false };
-      render();
-      cloudAI = await checkCloudAI(effectiveUrl(), currentToken);
+    if (act === 'retry' && pending && cloud) { await handleQuestion(pending,true); return; }
+    if (act === 'chip') { await handleQuestion(el.dataset.q || ''); return; }
+    if (act === 'clearChat') {
+      cancelChat();
+      saveMessages([]);
+      tab = 'chat';
       render();
       return;
     }
@@ -584,12 +439,9 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
     const el = e.target;
     const key = el.dataset && el.dataset.aiIn;
     if (!key) return;
-    if (key === 'mode') { prefs.mode = el.value; savePrefs(prefs); render(); refreshEngines(); return; }
-    if (key === 'cloudConsent') {
-      if (cloudAI.status !== 'ready') return;
-      if(!el.checked) topicCache.clear();
-      prefs[key] = !!el.checked;
-      savePrefs(prefs);
+    if (key === 'stats' && cloud && !busy) {
+      shareStats = el.checked;
+      history = [];
       render();
     }
   });
@@ -643,7 +495,7 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
     }
   });
 
-  dlg.addEventListener('close', () => { dlg.setAttribute('data-closed',''); themeObs.disconnect(); dlg.remove(); });
+  dlg.addEventListener('close', () => { cancelChat(); dlg.setAttribute('data-closed',''); themeObs.disconnect(); dlg.remove(); });
   dlg.addEventListener('click', (e) => { e.stopPropagation(); if (e.target === dlg) dlg.close(); });
 
   const syncTheme = () => {
@@ -658,5 +510,5 @@ export function openAssistant({ initialQuestion, getState, getSubjects, today, o
   if(initialQuestion) void handleQuestion(initialQuestion);
   else render();
   try { dlg.showModal(); } catch { dlg.setAttribute('open', ''); }
-  if(!sample) refreshEngines();
+  refreshEngines();
 }

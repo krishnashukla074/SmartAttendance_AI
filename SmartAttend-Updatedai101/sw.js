@@ -1,5 +1,5 @@
 const prefix = 'smartattend7:' + self.registration.scope + ':v';
-const V = prefix + '336';
+const V = prefix + '337';
 const FILES = ['./', 'index.html', 'calculator/', 'app.js', 'console.js', 'console.css', 'icons/skyline.webp', 'ai-engine.js', 'ai-ui.js', 'ai.css', 'sample-data.js', 'share/editor.js', 'share/editor.css', 'share/palette.js', 'share/data.js', 'share/art.js', 'share/sync-firebase.js', 'share/sync.js', 'share/markfill.js', 'print-report.html', 'print-report.js', 'compare.js', 'share/art-v191.js', 'share/scales.js', 'share/fonts/dm-sans.woff2', 'share/fonts/fraunces.woff2', 'logic.js', 'ocr.js', 'qr.js', 'config.js', 'deployment-config.js', 'app.css', 'fonts.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/mark-oxblood.svg', 'icons/mark-dark.svg'];
 self.addEventListener('install', e => e.waitUntil(caches.open(V).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith(prefix) && k !== V).map(k => caches.delete(k)))).then(() => self.clients.claim())));
