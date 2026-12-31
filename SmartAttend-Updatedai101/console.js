@@ -55,7 +55,7 @@ export function insight(rows,target,escape) {
 }
 export function coPilot(note) {
   return `<section class="ops-card ops-ai">
-    <div class="ops-title">${buddy}<h2>SmartAttend AI</h2><span class="ops-dot">Local</span>
+    <div class="ops-title">${buddy}<h2>SmartAttend AI</h2><span class="ops-dot">Ready</span>
     <button data-act="aiOpen" aria-label="Expand assistant" title="Expand assistant">${icon('expand',19)}</button></div>
     <div class="ops-insight">${note}</div>
     <div class="ops-prompts">${[['skip','Can I skip tomorrow?'],['graph','What if I miss 2 classes?'],['layers','Give me a study plan']].map(([glyph,q])=>`<button data-act="aiOpen" data-q="${q}">${icon(glyph,16)}${q}${icon('arrow',15)}</button>`).join('')}</div>

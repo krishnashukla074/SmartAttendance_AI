@@ -2,7 +2,7 @@
 // 3-tier ₹0 architecture:
 //   Tier 0: Local Smart Engine (uses logic.js directly, 0 API calls, offline, instant)
 //   Tier 1: Browser-based On-Device AI (Chrome Prompt API / Gemini Nano, 0 cloud calls)
-//   Tier 2: Cloudflare Worker proxy to Gemini free tier (GEMINI_API_KEY server-side only)
+//   Tier 2: Opt-in conversation through the project Worker
 
 import * as L from './logic.js';
 
@@ -302,24 +302,9 @@ export function answerLocally(rawQuestion, ctx, state, subs, today) {
     };
   }
 
-  // Common coaching requests use the fast, predictable local path.
-  if (/^(hi|hello|hey|good morning|good evening|good afternoon)( there)?$/.test(q)) {
-    return {handled:true, source:'local', reply:"Hello! I can help you with attendance, today's classes, GPA, tasks, and study planning.", suggestions:["Overall attendance","My tasks","Give me a study plan"]};
-  }
+  // Leave greetings, study plans and explanations to a conversational model.
   if (/^(help|what can you do|how can you help|show commands)$/.test(q)) {
-    return {handled:true, source:'local', reply:"Try these questions:\n- Overall attendance\n- Can I skip tomorrow?\n- Today's classes\n- SGPA summary\n- My tasks\n- Give me a study plan", suggestions:["Overall attendance","My tasks","SGPA summary"]};
-  }
-  if (/\b(study plan|study planning|revision plan|recovery study plan|exam revision tips|exam prep tips|exam preparation tips)\b/.test(q) && !/^(?:add|create|new|remind me to)\b/.test(q)) {
-    const risk=ctx.subjects.filter(s=>s.belowTarget).sort((a,b)=>(a.pct??100)-(b.pct??100)).slice(0,3);
-    const pending=ctx.tasks.pending.slice(0,3);
-    const lines=[
-      "1. Review today's lecture material in a focused 25-minute session.",
-      "2. Practise recall: close your notes and solve a few questions independently.",
-      risk.length ? "3. Prioritize attendance recovery for "+risk.map(s=>s.label).join(", ")+".": "3. Pick one difficult subject and work through practice problems.",
-      pending.length ? "4. Start with your pending tasks: "+pending.map(t=>t.title).join("; ")+".": "4. Write down upcoming deadlines in Tasks.",
-      "5. End with a short recap and set your next study goal."
-    ];
-    return {handled:true,source:'local',reply:"**Your quick study plan**\n"+lines.map(t=>"- "+t).join("\n"),suggestions:["Today's classes","Lowest subject","My tasks"]};
+    return {handled:true,source:'local',reply:'Check attendance, classes or tasks here. For study plans, quizzes and follow-up questions, enable AI chat.',suggestions:['Overall attendance','My tasks','Give me a study plan']};
   }
 
   // 1. Add task directly (zero API call!)
@@ -650,7 +635,7 @@ export async function askBrowserAI({ question, context, onProgress, timeoutMs = 
   } finally { destroy(session);session=null; }
 }
 
-/* ---------- Tier 2: Cloud Gemini via Cloudflare Worker Proxy ---------- */
+/* ---------- Opt-in cloud chat ---------- */
 
 export function normalizeApiUrl(raw) {
   try {
@@ -659,16 +644,6 @@ export function normalizeApiUrl(raw) {
     return u.origin;
   } catch { return ''; }
 }
-
-export const CLOUD_TOPICS = Object.freeze({
-  'test gemini connection': 'health',
-  'general study planning': 'study_plan',
-  'explain attendance calculations': 'attendance',
-  'explain sgpa and cgpa': 'gpa',
-  'general exam revision tips': 'exam_prep',
-  'general task prioritization': 'task_planning',
-});
-export function cloudTopicFor(question) { const q = String(question || '').trim().toLowerCase(); return Object.hasOwn(CLOUD_TOPICS,q) ? CLOUD_TOPICS[q] : ''; }
 
 export function getCooldownRemaining() {
   try {
@@ -702,41 +677,49 @@ function bumpDailyUsage(today) {
   } catch { return { day: today, count: 0 }; }
 }
 
-export async function checkCloudAI(apiUrl, idToken = '') {
-  const base = normalizeApiUrl(apiUrl);
-  const none = (status) => ({ status, configured: false, model: '', authRequired: true });
-  if (!base) return none('unset');
-  try {
-    const res = await fetch(base+'/api/health', {cache:'no-store',redirect:'error',signal:AbortSignal.timeout(5000)});
-    if (!res.ok) return none('error');
-    const data = await res.json();
-    if (data.authRequired !== true || data.privacyMode !== 'preset-only-v1') return none('unsafe');
-    if (!data.configured) return none('disabled');
-    if(typeof idToken==='function') idToken=await idToken();
-    if (!idToken) return none('sign_in');
-    const check = await fetch(base+'/api/eligibility',{headers:{Authorization:'Bearer '+idToken},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(5000)});
-    const result = await check.json().catch(()=>({}));
-    if (!check.ok || result.eligible !== true) return none('ineligible');
-    return {status:'ready',configured:true,model:data.model||'',authRequired:true};
-  } catch { return none('offline'); }
+// Only a new, explicit opt-in authorizes a free-text request. Never forward
+// the full browser model snapshot, local chat transcript or a Firebase token.
+export function coachStats(local) {
+  const { attended, conducted, pct, safeToSkip, mustAttend } = local.overall;
+  return { target:local.target, attended, conducted, pct, safeToSkip, mustAttend,
+    subjects:local.subjects.slice(0,16).map(({ attended,conducted,pct,safeToSkip,mustAttend },i)=>
+      ({label:'Subject '+(i+1),attended,conducted,pct,safeToSkip,mustAttend})) };
 }
 
-export async function askCloudGemini({ apiUrl, topic, idToken, today }) {
-  const base = normalizeApiUrl(apiUrl);
-  if (!base || !idToken || !Object.values(CLOUD_TOPICS).includes(topic)) return {ok:false,error:'not_allowed',message:'Cloud AI requires an approved signed-in account and a predefined generic topic.'};
-  const cooldown = getCooldownRemaining();
-  if (cooldown > 0) return {ok:false,error:'quota_exhausted',message:'Cloud quota is cooling down. Local assistant remains available.'};
+export function exactRequest(question, result) {
+  if (!result.handled) return false;
+  if (result.action || result.projection) return true;
+  const q = question.trim().toLowerCase();
+  if (/^(?:help|show commands|what can you do|how can you help)\??$/.test(q)) return true;
+  if (/^(?:what (?:is|are) (?!my |our |the (?:lowest|current))|how (?:do|does|to) |define |tell me about |give me an? (?!attendance|summary)|create a plan)/.test(q)) return false;
+  if (/\b(?:plan|advice|explain|why|ideas?|tips?|help|exercises?|quiz|teach|example|revise|revision|strategy|prepare|write|improve|recommend|suggest|compare|summarize|motivate|study|review|rewrite|simplify|describe|prioriti[sz]e)\b/.test(q)) return false;
+  return /\b(?:attendance|attend|absent|present|skip|bunk|miss|overall|lowest|timetable|schedule|classes|lectures|marks|percentage|streak|sgpa|cgpa|gpa|tasks?|todos?|assignments?|deadlines?|pending|risk|shortage|recover|unmarked)\b/.test(q)
+    || (q.split(/\s+/).length<=4 && !/^(?:hi|hello|hey|good )/.test(q));
+}
+
+export async function askCoach({apiUrl,question,history,stats,today,signal}) {
+  const base=normalizeApiUrl(apiUrl);
+  const fail = message => ({ok:false,message});
+  if(!base) return fail('Cloud chat is not configured on this site.');
+  const remaining=getCooldownRemaining();
+  if(remaining) return fail(`The AI limit was reached. Try again in ${remaining} seconds.`);
   try {
-    const res = await fetch(base+'/api/chat',{
-      method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+idToken},
-      body:JSON.stringify({topic}),cache:'no-store',redirect:'error',signal:AbortSignal.timeout(16000)
+    const res=await fetch(base+'/api/coach',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',cache:'no-store',signal,
+      body:JSON.stringify({question,history:history.slice(-4),...(stats?{stats}:{})})
     });
-    const data=await res.json().catch(()=>({}));
-    if(res.ok && data.ok && typeof data.reply==='string' && data.reply.trim()){
-      bumpDailyUsage(today);
-      return {ok:true,reply:data.reply,model:data.model||'Gemini',source:'gemini',cached:false};
+    if(res.status===429){
+      const seconds=Math.max(5,Math.min(3600,Number(res.headers.get('Retry-After'))||60));
+      setCooldown(seconds);
+      return fail(`The AI limit was reached. Try again in ${seconds} seconds.`);
     }
-    if(res.status===429)setCooldown(Number(data.retryAfterSec)||60);
-    return {ok:false,error:data.error||'upstream_error',message:data.message||'Cloud AI unavailable.'};
-  }catch{return {ok:false,error:'offline',message:'Cloud AI unavailable. Local assistant remains available.'};}
+    if(res.status===403 || res.status===404) return fail('The Worker does not accept chat from this site yet.');
+    const data=await res.json().catch(()=>null);
+    if(!res.ok || !data?.ok || typeof data.reply!=='string' || !data.reply.trim()) return fail('The cloud model is unavailable. Please retry in a moment.');
+    bumpDailyUsage(today);
+    return {ok:true,reply:data.reply.trim().slice(0,5000),source:'cloud',model:'Cloudflare AI'};
+  } catch {
+    return fail(signal.aborted?'Cloud chat timed out. Please try again.':'Could not reach the Worker. Check your connection or the site’s allowed origin.');
+  }
 }
